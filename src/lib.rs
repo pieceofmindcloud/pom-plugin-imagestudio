@@ -70,6 +70,8 @@ impl Plugin {
                     "id": "comfyui", "kind": "app", "name": "ComfyUI",
                     "status": status.phase, "version": installer::VERSION,
                     "detail": status.detail,
+                    // The POM's Logs screen gives ComfyUI a tab (`rpc.logs`).
+                    "logs": true,
                 })];
                 // The image service tells POM's deploy screen this machine
                 // runs ComfyUI, and lists what it serves to the network.
@@ -123,6 +125,27 @@ impl Plugin {
                 status["context"] = self.supervisor.context_public();
                 Ok(status)
             }
+            // ComfyUI's own output for the POM's Logs screen (`rpc.logs`,
+            // `{service, lines}` -> `{lines}`): the installer's log until
+            // ComfyUI is installed, then ComfyUI's, and the bridge's errors
+            // after them. An admin or this machine's worker reads it.
+            "rpc.logs" => {
+                if request["profile"] != "admin" && request["profile"] != "worker" {
+                    return Ok(json!({"error": "only an admin or this machine's worker reads the ComfyUI log"}));
+                }
+                let lines = request["params"]["lines"].as_u64().unwrap_or(500).clamp(1, 2000) as usize;
+                let base = plugin_directory()?;
+                let installing = !self.supervisor.installed() || self.supervisor.status().phase == "installing";
+                let main = if installing { "install.log" } else { "comfyui.log" };
+                let mut out = log_tail(&base.join(main), lines);
+                out.extend(
+                    log_tail(&base.join("bridge.log"), lines / 5 + 1)
+                        .into_iter()
+                        .map(|line| format!("[bridge] {line}")),
+                );
+                let skip = out.len().saturating_sub(lines);
+                Ok(json!({"lines": out.split_off(skip)}))
+            }
             // Plugins are local to their node: any profile may install and
             // open the application on its own machine.
             "rpc.install" => Ok(json!({
@@ -131,6 +154,34 @@ impl Plugin {
             _ => Err("unknown operation".into()),
         }
     }
+}
+
+/// The last `lines` non-empty lines of a log file; nothing when it is absent.
+/// Reads at most the file's last 512 KiB, so a long-running log costs little.
+fn log_tail(path: &std::path::Path, lines: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let start = length.saturating_sub(512 * 1024);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let all: Vec<&str> = text
+        .lines()
+        .skip(usize::from(start > 0))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    all[all.len().saturating_sub(lines)..]
+        .iter()
+        .map(|line| line.to_string())
+        .collect()
 }
 
 /// `<directory of POM_PLUGIN_DB>/<plugin_code>`: fixed files of this plugin
@@ -211,6 +262,26 @@ mod tests {
         } else {
             assert!(ui_manifest().is_err());
         }
+    }
+
+    #[test]
+    fn log_tail_keeps_the_last_lines_and_skips_blank_ones() {
+        let dir = std::env::temp_dir().join(format!("imagestudio-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("comfyui.log");
+        std::fs::write(&file, "one\n\ntwo\nthree\n").unwrap();
+        assert_eq!(log_tail(&file, 2), vec!["two", "three"]);
+        assert!(log_tail(&dir.join("absent.log"), 5).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_comfyui_log_is_refused_to_a_visitor() {
+        let plugin = Plugin::new(&Value::Null).unwrap();
+        let refused = plugin
+            .query(&json!({"operation": "rpc.logs", "profile": "visitor", "params": {}}))
+            .unwrap();
+        assert!(refused["error"].is_string());
     }
 
     #[test]
