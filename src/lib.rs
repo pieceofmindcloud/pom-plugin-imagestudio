@@ -131,12 +131,22 @@ impl Plugin {
             // after them. An admin or this machine's worker reads it.
             "rpc.logs" => {
                 if request["profile"] != "admin" && request["profile"] != "worker" {
-                    return Ok(json!({"error": "only an admin or this machine's worker reads the ComfyUI log"}));
+                    return Ok(
+                        json!({"error": "only an admin or this machine's worker reads the ComfyUI log"}),
+                    );
                 }
-                let lines = request["params"]["lines"].as_u64().unwrap_or(500).clamp(1, 2000) as usize;
+                let lines = request["params"]["lines"]
+                    .as_u64()
+                    .unwrap_or(500)
+                    .clamp(1, 2000) as usize;
                 let base = plugin_directory()?;
-                let installing = !self.supervisor.installed() || self.supervisor.status().phase == "installing";
-                let main = if installing { "install.log" } else { "comfyui.log" };
+                let installing =
+                    !self.supervisor.installed() || self.supervisor.status().phase == "installing";
+                let main = if installing {
+                    "install.log"
+                } else {
+                    "comfyui.log"
+                };
                 let mut out = log_tail(&base.join(main), lines);
                 out.extend(
                     log_tail(&base.join("bridge.log"), lines / 5 + 1)
