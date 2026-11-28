@@ -20,5 +20,10 @@
         "description": "Install the CPU build of PyTorch and run everything on the CPU (--cpu). Slow; for machines without a supported GPU."
       }
     ]
+  },
+  "sandbox": {
+    "network": "internet",
+    "listen": "loopback",
+    "gpu": true
   }
 }
