@@ -85,4 +85,31 @@ fn main() {
     fs::write(output, generated).expect("write embedded asset index");
     println!("cargo:rerun-if-changed=ui/manifest.json");
     println!("cargo:rerun-if-changed=i18n");
+    build_kfd_shim(&root);
+}
+
+/// `runtime/kfd_event_age.c` as a shared library in `OUT_DIR`, embedded for
+/// ComfyUI on ROCm (`LD_PRELOAD`). Other targets embed an empty file.
+fn build_kfd_shim(root: &Path) {
+    let source = root.join("runtime/kfd_event_age.c");
+    println!("cargo:rerun-if-changed={}", source.display());
+    println!("cargo:rerun-if-env-changed=CC");
+    let output =
+        Path::new(&env::var("OUT_DIR").expect("output directory")).join("kfd_event_age.so");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        fs::write(&output, b"").expect("write empty KFD shim");
+        return;
+    }
+    let compiler = env::var("CC").unwrap_or_else(|_| "cc".into());
+    let status = std::process::Command::new(&compiler)
+        .args(["-O2", "-shared", "-fPIC", "-Wall", "-Werror", "-o"])
+        .arg(&output)
+        .arg(&source)
+        .arg("-ldl")
+        .status()
+        .unwrap_or_else(|err| panic!("run {compiler} for the KFD shim: {err}"));
+    assert!(
+        status.success(),
+        "{compiler} could not build runtime/kfd_event_age.c"
+    );
 }

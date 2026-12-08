@@ -17,6 +17,9 @@ use std::{
 };
 
 const BRIDGE: &str = include_str!("../runtime/bridge.py");
+/// `runtime/kfd_event_age.c`, built by `build.rs`: keeps ROCr's event thread
+/// from spinning a core (see the source).
+const KFD_SHIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kfd_event_age.so"));
 const POM_NODES: &str = include_str!("../runtime/pom_nodes.py");
 const POM_NODES_WEB: &str = include_str!("../runtime/web/pom.js");
 const POM_COMPONENTS: &str = include_str!("../runtime/pom_components.py");
@@ -452,6 +455,9 @@ impl Supervisor {
                 None => cmd.env_remove(key),
             };
         }
+        if let Some(preload) = kfd_preload(&base, backend)? {
+            cmd.env("LD_PRELOAD", preload);
+        }
         // A device's ComfyUI sees only its GPU.
         if let Some((key, value)) = server.device.as_ref().and_then(|d| d.pin.clone()) {
             cmd.env(key, value);
@@ -655,6 +661,24 @@ pub fn bridge_env(context: &Context) -> Vec<(&'static str, Option<String>)> {
     ]
 }
 
+/// On a ROCm build, writes the KFD shim next to the bridge and gives the
+/// `LD_PRELOAD` that loads it (ahead of any inherited one) into the bridge and
+/// so into ComfyUI.
+fn kfd_preload(base: &Path, backend: &str) -> Result<Option<String>, String> {
+    if !backend.starts_with("rocm") || KFD_SHIM.is_empty() {
+        return Ok(None);
+    }
+    let shim = base.join("kfd_event_age.so");
+    if fs::read(&shim).ok().as_deref() != Some(KFD_SHIM) {
+        fs::write(&shim, KFD_SHIM).map_err(|_| "Cannot prepare the KFD shim")?;
+    }
+    let shim = shim.to_string_lossy().into_owned();
+    Ok(Some(match std::env::var("LD_PRELOAD") {
+        Ok(inherited) if !inherited.trim().is_empty() => format!("{shim}:{inherited}"),
+        _ => shim,
+    }))
+}
+
 /// The command line of a server: the preferences' flags and, for a CPU
 /// device, `--cpu` (a GPU device is pinned by its environment instead).
 pub fn device_args(context: &Context, device: Option<&crate::components::Device>) -> Vec<String> {
@@ -744,6 +768,20 @@ fn private_directory(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kfd_shim_loads_only_on_rocm() {
+        let base = std::env::temp_dir().join(format!("pom-comfyui-kfd-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        assert_eq!(kfd_preload(&base, "cu130").unwrap(), None);
+        assert_eq!(kfd_preload(&base, "cpu").unwrap(), None);
+        let preload = kfd_preload(&base, "rocm7.2").unwrap().unwrap();
+        let shim = base.join("kfd_event_age.so");
+        assert!(preload.starts_with(&*shim.to_string_lossy()));
+        assert_eq!(fs::read(&shim).unwrap(), KFD_SHIM);
+        assert_eq!(&KFD_SHIM[..4], b"\x7fELF");
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     /// An absolute path on this platform (Windows needs a drive).
     fn abs(path: &str) -> String {
