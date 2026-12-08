@@ -41,6 +41,9 @@ pub struct Status {
     step: Option<(Step, Instant, Option<f64>)>,
     /// While installing: `install` or `update`.
     mode: Option<&'static str>,
+    /// When ready: the PyTorch build ComfyUI runs (`cu130`, `rocm7.2`,
+    /// `cpu`...), which tells POM's GPU arbiter the card it uses.
+    backend: Option<&'static str>,
 }
 impl Status {
     fn new(phase: &str, detail: &str) -> Self {
@@ -51,6 +54,7 @@ impl Status {
             token: None,
             step: None,
             mode: None,
+            backend: None,
         }
     }
     pub fn public(&self) -> Value {
@@ -68,7 +72,11 @@ impl Status {
     }
     pub fn upstream(&self) -> Value {
         if self.phase == "ready" {
-            json!({"status":"ready", "port":self.port, "token":self.token})
+            let mut upstream = json!({"status":"ready", "port":self.port, "token":self.token});
+            if let Some(backend) = self.backend {
+                upstream["backend"] = json!(backend);
+            }
+            upstream
         } else if self.phase == "error" {
             json!({"status":"error", "error":self.detail})
         } else {
@@ -484,6 +492,7 @@ impl Supervisor {
             token: Some(token.into()),
             step: None,
             mode: None,
+            backend: Some(backend),
         };
         loop {
             thread::sleep(Duration::from_secs(2));
@@ -804,9 +813,11 @@ mod tests {
             token: Some("secret-secret-secret".into()),
             step: None,
             mode: None,
+            backend: Some("rocm7.2"),
         };
         assert!(!status.public().to_string().contains("secret"));
         assert_eq!(status.upstream()["token"], "secret-secret-secret");
+        assert_eq!(status.upstream()["backend"], "rocm7.2");
     }
 
     #[test]
