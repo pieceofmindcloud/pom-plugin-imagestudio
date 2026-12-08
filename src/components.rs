@@ -56,6 +56,67 @@ pub fn in_flight_file(state: &Path) -> PathBuf {
     state.join(IN_FLIGHT_FILE)
 }
 
+/// The in-flight file of the ComfyUI pinned to one device (`Device::tag`):
+/// each process writes its own, so two never overwrite each other's counts.
+pub fn in_flight_file_for(state: &Path, tag: &str) -> PathBuf {
+    state.join(format!("pom-inflight-{tag}.json"))
+}
+
+/// The device a component runs on: a ComfyUI of its own pinned to one GPU, or
+/// on the CPU. A component without one runs on the main ComfyUI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    /// `gpu:<index>` (the POM node's GPU index) or `cpu`.
+    pub key: String,
+    /// The variable that pins the GPU and its value, from the node's
+    /// `gpu_devices` entry: the vendor's runtime numbers its own cards
+    /// (`ordinal`), the node numbers every card (`index`).
+    pub pin: Option<(&'static str, String)>,
+}
+
+impl Device {
+    /// The device of an assignment (`device`, `gpu_devices`); `None` for the
+    /// main ComfyUI or a device this plugin does not know.
+    pub fn of(assignment: &Value) -> Option<Self> {
+        let key = assignment["device"].as_str()?;
+        if key == "cpu" {
+            return Some(Self {
+                key: key.into(),
+                pin: None,
+            });
+        }
+        let index: u64 = key.strip_prefix("gpu:")?.parse().ok()?;
+        let entry = assignment["gpu_devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|gpu| gpu["index"].as_u64() == Some(index));
+        let ordinal = entry
+            .and_then(|gpu| gpu["ordinal"].as_u64())
+            .unwrap_or(index)
+            .to_string();
+        let pin = match entry.and_then(|gpu| gpu["vendor"].as_str()) {
+            Some("amd") => Some(("HIP_VISIBLE_DEVICES", ordinal)),
+            Some("nvidia") | None => Some(("CUDA_VISIBLE_DEVICES", ordinal)),
+            // Apple silicon has one device: nothing to pin.
+            Some(_) => None,
+        };
+        Some(Self {
+            key: key.into(),
+            pin,
+        })
+    }
+
+    /// A name for its files: `gpu1`, `cpu`.
+    pub fn tag(&self) -> String {
+        self.key.replace(':', "")
+    }
+
+    pub fn is_cpu(&self) -> bool {
+        self.key == "cpu"
+    }
+}
+
 pub struct Served {
     list: PathBuf,
     comfy: PathBuf,
@@ -174,9 +235,33 @@ impl Served {
             "component": component,
             "paths": paths,
             "options": assignment.get("options").cloned().unwrap_or(json!({})),
+            // Kept so the device's ComfyUI comes back after a restart.
+            "device": assignment.get("device").cloned().unwrap_or(Value::Null),
+            "gpu_devices": assignment.get("gpu_devices").cloned().unwrap_or(json!([])),
         }));
         self.save(&items);
         Ok(())
+    }
+
+    /// The device a served component runs on; `None`: the main ComfyUI.
+    pub fn device_of(&self, deploy_id: &str, component: &str) -> Option<Device> {
+        self.items
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|item| item["deploy_id"] == deploy_id && item["component"] == component)
+            .and_then(Device::of)
+    }
+
+    /// Every device a served component runs on, once each.
+    pub fn devices(&self) -> Vec<Device> {
+        let mut devices: Vec<Device> = Vec::new();
+        for device in self.items.lock().unwrap().iter().filter_map(Device::of) {
+            if !devices.iter().any(|known| known.key == device.key) {
+                devices.push(device);
+            }
+        }
+        devices
     }
 
     /// Stop serving a deployment: one component of it, or all of them.
@@ -242,17 +327,56 @@ impl Served {
         list
     }
 
+    /// Every ComfyUI's calls in flight: the main one's file and each
+    /// device's (`in_flight_file_for`), keyed `deploy_id/component`.
+    fn in_flight_counts(&self) -> serde_json::Map<String, Value> {
+        let mut counts = serde_json::Map::new();
+        let mut files = vec![self.in_flight.clone()];
+        if let Some(dir) = self.in_flight.parent() {
+            files.extend(
+                fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("pom-inflight-") && n.ends_with(".json"))
+                    }),
+            );
+        }
+        for file in files {
+            let Some(Value::Object(map)) = fs::read(&file)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            else {
+                continue;
+            };
+            for (key, value) in map {
+                let total = counts.get(&key).and_then(Value::as_u64).unwrap_or(0)
+                    + value.as_u64().unwrap_or(0);
+                counts.insert(key, json!(total));
+            }
+        }
+        counts
+    }
+
     /// The `image` service for `host.services`: file names, never paths.
-    pub fn service(&self, phase: &str, detail: &str) -> Value {
-        let status = match phase {
+    /// `phase` is the main ComfyUI's; `device_phases` each device's
+    /// (`Device::key` -> phase), which its components report instead.
+    pub fn service(
+        &self,
+        phase: &str,
+        detail: &str,
+        device_phases: &std::collections::BTreeMap<String, String>,
+    ) -> Value {
+        let status_of = |phase: &str| match phase {
             "ready" => "ready",
             "error" => "error",
             _ => "loading",
         };
-        let in_flight: Value = fs::read(&self.in_flight)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or(Value::Null);
+        let in_flight = self.in_flight_counts();
         let components: Vec<Value> = self
             .items
             .lock()
@@ -275,11 +399,24 @@ impl Served {
                     item["deploy_id"].as_str().unwrap_or_default(),
                     item["component"].as_str().unwrap_or_default()
                 );
-                json!({
+                let status = match Device::of(item) {
+                    Some(device) => status_of(
+                        device_phases
+                            .get(&device.key)
+                            .map(String::as_str)
+                            .unwrap_or("starting"),
+                    ),
+                    None => status_of(phase),
+                };
+                let mut entry = json!({
                     "deploy_id": item["deploy_id"], "name": item["name"],
                     "component": item["component"], "files": files, "status": status,
                     "in_flight": in_flight.get(&key).and_then(Value::as_u64).unwrap_or(0),
-                })
+                });
+                if let Some(device) = item["device"].as_str() {
+                    entry["device"] = json!(device);
+                }
+                entry
             })
             .collect();
         let workflows = self.workflows();
@@ -357,7 +494,7 @@ mod tests {
                 "graph": {}}"#,
         )
         .unwrap();
-        let service = served.service("ready", "");
+        let service = served.service("ready", "", &Default::default());
         let parts = service["components"].as_array().unwrap();
         let vae = parts.iter().find(|c| c["component"] == "vae").unwrap();
         assert_eq!(vae["in_flight"], 2);
@@ -407,17 +544,17 @@ mod tests {
             .serve(&assignment("img-1", "vae", &model), true)
             .unwrap();
         let reloaded = Served::new(&state, &home);
-        let service = reloaded.service("ready", "");
+        let service = reloaded.service("ready", "", &Default::default());
         assert_eq!(service["kind"], "image");
         assert_eq!(service["components"][0]["deploy_id"], "img-1");
         assert_eq!(service["components"][0]["component"], "vae");
         assert_eq!(service["components"][0]["status"], "ready");
         assert_eq!(
-            reloaded.service("starting", "")["components"][0]["status"],
+            reloaded.service("starting", "", &Default::default())["components"][0]["status"],
             "loading"
         );
         assert_eq!(
-            reloaded.service("error", "x")["components"][0]["status"],
+            reloaded.service("error", "x", &Default::default())["components"][0]["status"],
             "error"
         );
     }
@@ -472,10 +609,12 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.contains("x.safetensors"), "{error}");
-        assert!(served.service("ready", "")["components"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            served.service("ready", "", &Default::default())["components"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -496,7 +635,7 @@ mod tests {
             .serve(&assignment("img-2", "vae", &model), true)
             .unwrap();
         served.release("img-1", None);
-        let components = served.service("ready", "")["components"].clone();
+        let components = served.service("ready", "", &Default::default())["components"].clone();
         assert_eq!(components.as_array().unwrap().len(), 1);
         assert_eq!(components[0]["deploy_id"], "img-2");
     }
@@ -557,7 +696,7 @@ mod tests {
         let (_root, state, home, _model) = dirs();
         let served = Served::new(&state, &home);
         served.publish();
-        let _ = served.service("ready", "");
+        let _ = served.service("ready", "", &Default::default());
         assert!(!state.exists() && !home.exists());
     }
 
@@ -568,7 +707,7 @@ mod tests {
         served
             .serve(&assignment("img-1", "vae", &model), true)
             .unwrap();
-        let text = served.service("ready", "").to_string();
+        let text = served.service("ready", "", &Default::default()).to_string();
         assert!(!text.contains(&*model.to_string_lossy()), "{text}");
         assert!(text.contains("\"ae.safetensors\""), "{text}");
     }

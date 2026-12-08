@@ -81,7 +81,7 @@ impl Plugin {
                     } else {
                         "waiting"
                     };
-                    services.push(served.service(phase, ""));
+                    services.push(served.service(phase, "", &self.supervisor.device_phases()));
                 }
                 Ok(json!({ "services": services }))
             }
@@ -91,6 +91,10 @@ impl Plugin {
                     Ok(()) => {
                         // Answer within the query budget; ComfyUI starts behind.
                         self.supervisor.launch(false);
+                        // A component given a device runs on its own ComfyUI.
+                        if let Some(device) = components::Device::of(request) {
+                            self.supervisor.launch_device(&device);
+                        }
                         Ok(json!({"status": "accepted"}))
                     }
                     Err(error) => Ok(json!({"status": "refused", "error": error})),
@@ -102,6 +106,7 @@ impl Plugin {
                     .ok_or("deploy_id is missing")?;
                 let component = request["component"].as_str();
                 self.supervisor.served()?.release(deploy_id, component);
+                self.supervisor.retire_unused();
                 Ok(json!({"status": "accepted"}))
             }
             "component.upstream" => {
@@ -110,8 +115,11 @@ impl Plugin {
                 if !self.supervisor.served()?.serves(deploy_id, component) {
                     return Err(format!("{component} of {deploy_id} is not served here"));
                 }
-                Ok(self.supervisor.status().upstream())
+                let device = self.supervisor.served()?.device_of(deploy_id, component);
+                Ok(self.supervisor.upstream_of(device.as_ref()))
             }
+            // Every running ComfyUI, for POM's GPU arbiter to free them all.
+            "component.upstreams" => Ok(json!({"upstreams": self.supervisor.upstreams()})),
             "ui.manifest" => ui_manifest(),
             "ui.asset" => {
                 let path = request["path"].as_str().ok_or("asset path is missing")?;

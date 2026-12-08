@@ -208,9 +208,12 @@ def serve(base, source, home):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
-    env = {key: value for key, value in os.environ.items() if key != "POM_COMFYUI_ARGS"}
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("POM_COMFYUI_ARGS", "POM_COMFYUI_LOG")}
     env["PYTHONUNBUFFERED"] = "1"
-    log = (base / "comfyui.log").open("ab", buffering=0)
+    # A ComfyUI pinned to one device logs apart (`comfyui-gpu1.log`).
+    log_name = os.path.basename(os.environ.get("POM_COMFYUI_LOG") or "comfyui.log")
+    log = (base / log_name).open("ab", buffering=0)
     child = subprocess.Popen(comfy_command(source, home, port), cwd=source, env=env,
                              stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                              start_new_session=(os.name != "nt"),
@@ -219,14 +222,14 @@ def serve(base, source, home):
         # The first start of a new install compiles and imports a lot.
         for _ in range(600):
             if child.poll() is not None:
-                raise RuntimeError("ComfyUI exited; see comfyui.log")
+                raise RuntimeError(f"ComfyUI exited; see {log_name}")
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                     break
             except OSError:
                 time.sleep(1)
         else:
-            raise RuntimeError("ComfyUI did not start; see comfyui.log")
+            raise RuntimeError(f"ComfyUI did not start; see {log_name}")
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bridge)
         server.daemon_threads = True
         server.secret = secrets.token_hex(32)

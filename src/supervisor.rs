@@ -101,12 +101,82 @@ pub fn progress_at(step: Step, elapsed: Duration, measured: Option<f64>) -> u8 {
     (start + (end - start) * 0.95 * fraction).floor() as u8
 }
 
-pub struct Supervisor {
+/// One ComfyUI server: the main one (the screen, the Chat's workflows and the
+/// components given no device), or one pinned to a device a component was
+/// given (`components::Device`).
+pub struct Server {
     status: Mutex<Status>,
     process: Mutex<Option<Running>>,
+    busy: Mutex<bool>,
+    device: Option<crate::components::Device>,
+}
+impl Server {
+    fn new(device: Option<crate::components::Device>) -> Arc<Self> {
+        let status = match device {
+            None => Status::new("waiting", "Install ComfyUI to begin"),
+            Some(_) => Status::new("stopped", "Not started"),
+        };
+        Arc::new(Self {
+            status: Mutex::new(status),
+            process: Mutex::new(None),
+            busy: Mutex::new(false),
+            device,
+        })
+    }
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap().clone()
+    }
+    fn set(&self, phase: &str, detail: &str) {
+        *self.status.lock().unwrap() = Status::new(phase, detail);
+    }
+    /// The file names this server writes: `comfyui.log` for the main one,
+    /// `comfyui-gpu1.log` for the one on GPU 1.
+    fn suffix(&self) -> String {
+        self.device
+            .as_ref()
+            .map(|device| format!("-{}", device.tag()))
+            .unwrap_or_default()
+    }
+    /// `None` while another launch runs; `Some(false)` when the server is
+    /// already up and nothing has to start; `Some(true)` when the caller
+    /// starts it, the phase already off any previous error.
+    fn begin_launch(&self, restart: bool) -> Option<bool> {
+        let mut busy = self.busy.lock().unwrap();
+        if *busy {
+            return None;
+        }
+        if !restart && self.status().phase == "ready" {
+            return Some(false);
+        }
+        *busy = true;
+        self.set("starting", "Starting ComfyUI");
+        Some(true)
+    }
+    /// Stops this server's ComfyUI.
+    fn stop(&self) {
+        if let Some(mut running) = self.process.lock().unwrap().take() {
+            // Closing stdin makes the bridge stop ComfyUI's whole process
+            // group; give its grace time (5 s) to finish.
+            drop(running.stdin);
+            for _ in 0..70 {
+                if matches!(running.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            let _ = running.child.kill();
+            let _ = running.child.wait();
+        }
+    }
+}
+
+pub struct Supervisor {
+    /// The main ComfyUI.
+    main: Arc<Server>,
+    /// One ComfyUI per device a served component was given (`Device::key`).
+    workers: Mutex<std::collections::BTreeMap<String, Arc<Server>>>,
     installer: Mutex<Option<Child>>,
     context: Mutex<Context>,
-    busy: Mutex<bool>,
     /// The image model components this node serves (`components.rs`), kept
     /// beside ComfyUI's home, which the context sets.
     served: Mutex<Option<Arc<crate::components::Served>>>,
@@ -114,11 +184,10 @@ pub struct Supervisor {
 impl Supervisor {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            status: Mutex::new(Status::new("waiting", "Install ComfyUI to begin")),
-            process: Mutex::new(None),
+            main: Server::new(None),
+            workers: Mutex::new(Default::default()),
             installer: Mutex::new(None),
             context: Mutex::new(Context::default()),
-            busy: Mutex::new(false),
             served: Mutex::new(None),
         })
     }
@@ -148,15 +217,88 @@ impl Supervisor {
             .map(|base| base.join(".installed").exists())
             .unwrap_or(false)
     }
+    /// The main ComfyUI's status.
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap().clone()
+        self.main.status()
+    }
+    /// The ComfyUI of `device`, created (stopped) the first time.
+    fn worker(&self, device: &crate::components::Device) -> Arc<Server> {
+        let mut workers = self.workers.lock().unwrap();
+        Arc::clone(
+            workers
+                .entry(device.key.clone())
+                .or_insert_with(|| Server::new(Some(device.clone()))),
+        )
+    }
+    /// Starts the ComfyUI of `device` when it is not up.
+    pub fn launch_device(self: &Arc<Self>, device: &crate::components::Device) -> bool {
+        let server = self.worker(device);
+        self.launch_on(server, false)
+    }
+    /// Where a component's calls go: its device's ComfyUI (started when it is
+    /// stopped, as after the plugin restarted), else the main one.
+    pub fn upstream_of(self: &Arc<Self>, device: Option<&crate::components::Device>) -> Value {
+        let Some(device) = device else {
+            return self.main.status().upstream();
+        };
+        let server = self.worker(device);
+        if server.status().phase == "stopped" {
+            self.launch_on(Arc::clone(&server), false);
+        }
+        server.status().upstream()
+    }
+    /// Every running ComfyUI's address, for POM's GPU arbiter to free them all.
+    pub fn upstreams(&self) -> Vec<Value> {
+        let mut servers = vec![Arc::clone(&self.main)];
+        servers.extend(self.workers.lock().unwrap().values().cloned());
+        servers
+            .iter()
+            .map(|server| {
+                (
+                    server.device.as_ref().map(|d| d.key.clone()),
+                    server.status(),
+                )
+            })
+            .filter(|(_, status)| status.phase == "ready")
+            .map(|(device, status)| {
+                let mut upstream = status.upstream();
+                upstream["device"] = json!(device);
+                upstream
+            })
+            .collect()
+    }
+    /// Each device's ComfyUI phase (`Device::key` -> phase).
+    pub fn device_phases(&self) -> std::collections::BTreeMap<String, String> {
+        self.workers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, server)| (key.clone(), server.status().phase))
+            .collect()
+    }
+    /// Stops the ComfyUI of every device no served component uses any more,
+    /// in the background (a stop waits for ComfyUI to exit).
+    pub fn retire_unused(&self) {
+        let used: Vec<String> = self
+            .served()
+            .map(|served| served.devices().into_iter().map(|d| d.key).collect())
+            .unwrap_or_default();
+        let retired: Vec<Arc<Server>> = {
+            let mut workers = self.workers.lock().unwrap();
+            let keys: Vec<String> = workers
+                .keys()
+                .filter(|key| !used.contains(key))
+                .cloned()
+                .collect();
+            keys.iter().filter_map(|key| workers.remove(key)).collect()
+        };
+        if !retired.is_empty() {
+            thread::spawn(move || retired.iter().for_each(|server| server.stop()));
+        }
     }
     /// What the screen may see of the node's configuration (no secret).
     pub fn context_public(&self) -> Value {
         self.context.lock().unwrap().public_json()
-    }
-    fn set(&self, phase: &str, detail: &str) {
-        *self.status.lock().unwrap() = Status::new(phase, detail);
     }
     /// The launch flags of the running server depend on the preferences; a
     /// change of them (or of the gateway key) restarts a running server.
@@ -176,46 +318,41 @@ impl Supervisor {
         if let Ok(base) = plugin_directory() {
             if base.join(".installed").exists() {
                 self.launch(changed);
+                // Each device a served component runs on has its ComfyUI too.
+                let devices = self.served().map(|s| s.devices()).unwrap_or_default();
+                for device in devices {
+                    let server = self.worker(&device);
+                    self.launch_on(server, changed);
+                }
             }
         }
     }
-    /// `None` while another launch runs; `Some(false)` when the server is
-    /// already up and nothing has to start; `Some(true)` when the caller
-    /// starts it, the phase already off any previous error.
-    fn begin_launch(&self, restart: bool) -> Option<bool> {
-        let mut busy = self.busy.lock().unwrap();
-        if *busy {
-            return None;
-        }
-        if !restart && self.status().phase == "ready" {
-            return Some(false);
-        }
-        *busy = true;
-        self.set("starting", "Starting ComfyUI");
-        Some(true)
-    }
+    /// Starts the main ComfyUI.
     pub fn launch(self: &Arc<Self>, restart: bool) -> bool {
-        match self.begin_launch(restart) {
+        self.launch_on(Arc::clone(&self.main), restart)
+    }
+    fn launch_on(self: &Arc<Self>, server: Arc<Server>, restart: bool) -> bool {
+        match server.begin_launch(restart) {
             None => return false,
             Some(false) => return true,
             Some(true) => {}
         }
         let this = Arc::clone(self);
         thread::spawn(move || {
-            if let Err(error) = this.start() {
-                this.stop();
+            if let Err(error) = this.start(&server) {
+                server.stop();
                 // Never subprocess output, environment or credentials.
-                this.set("error", &error);
+                server.set("error", &error);
             }
-            *this.busy.lock().unwrap() = false;
+            *server.busy.lock().unwrap() = false;
         });
         true
     }
-    fn start(&self) -> Result<(), String> {
+    fn start(&self, server: &Server) -> Result<(), String> {
         let base = plugin_directory()?;
         fs::create_dir_all(&base).map_err(|_| "Cannot create ComfyUI runtime directory")?;
         private_directory(&base)?;
-        self.stop();
+        server.stop();
         let context = self.context.lock().unwrap().clone();
         // Models, custom nodes, inputs, outputs and workflows belong to the
         // operator: they live in the workspace, not next to the runtime.
@@ -240,11 +377,11 @@ impl Supervisor {
             InstallMode::Installed => None,
         };
         if mode.is_some() {
-            self.set("installing", "Installing ComfyUI (see install.log)");
+            server.set("installing", "Installing ComfyUI (see install.log)");
         }
         let report = |step: Step, measured: Option<f64>| {
             let Some(mode) = mode else { return };
-            let mut status = self.status.lock().unwrap();
+            let mut status = server.status.lock().unwrap();
             let since = match status.step {
                 Some((current, since, _)) if current == step => since,
                 _ => Instant::now(),
@@ -253,7 +390,7 @@ impl Supervisor {
             status.mode = Some(mode);
         };
         let lock = if mode.is_some() {
-            Some(self.lock_runtime(&runtime)?)
+            Some(self.lock_runtime(server, &runtime)?)
         } else {
             None
         };
@@ -268,12 +405,13 @@ impl Supervisor {
             .map_err(|_| "Cannot mark ComfyUI installation")?;
         remove_legacy_install(&base);
         install_pom_nodes(&home)?;
-        self.set("starting", "Starting ComfyUI");
+        server.set("starting", "Starting ComfyUI");
 
+        let suffix = server.suffix();
         let bridge = base.join("bridge.py");
         fs::write(&bridge, BRIDGE).map_err(|_| "Cannot prepare ComfyUI bridge")?;
-        let log =
-            fs::File::create(base.join("bridge.log")).map_err(|_| "Cannot open bridge log")?;
+        let log = fs::File::create(base.join(format!("bridge{suffix}.log")))
+            .map_err(|_| "Cannot open bridge log")?;
         let mut cmd = Command::new(&python);
         cmd.arg("-I")
             .arg(&bridge)
@@ -282,13 +420,20 @@ impl Supervisor {
             .arg(&home)
             .current_dir(&base)
             .env_remove("PYTHONPATH")
-            .env("POM_COMFYUI_ARGS", comfy_args(&context).join("\n"))
+            .env(
+                "POM_COMFYUI_ARGS",
+                device_args(&context, server.device.as_ref()).join("\n"),
+            )
+            .env("POM_COMFYUI_LOG", format!("comfyui{suffix}.log"))
             // This node's own served list and in-flight counts: the nodes of one
             // machine share ComfyUI's home, so these never live there.
             .env("POM_SERVED_FILE", crate::components::comfy_file(&base))
             .env(
                 "POM_INFLIGHT_FILE",
-                crate::components::in_flight_file(&base),
+                match &server.device {
+                    Some(device) => crate::components::in_flight_file_for(&base, &device.tag()),
+                    None => crate::components::in_flight_file(&base),
+                },
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -298,6 +443,10 @@ impl Supervisor {
                 Some(value) => cmd.env(key, value),
                 None => cmd.env_remove(key),
             };
+        }
+        // A device's ComfyUI sees only its GPU.
+        if let Some((key, value)) = server.device.as_ref().and_then(|d| d.pin.clone()) {
+            cmd.env(key, value);
         }
         #[cfg(target_os = "linux")]
         unsafe {
@@ -312,7 +461,7 @@ impl Supervisor {
         let mut child = cmd.spawn().map_err(|_| "Cannot start the ComfyUI bridge")?;
         let stdin = child.stdin.take().ok_or("Bridge stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("Bridge stdout unavailable")?;
-        *self.process.lock().unwrap() = Some(Running { child, stdin });
+        *server.process.lock().unwrap() = Some(Running { child, stdin });
         let mut line = String::new();
         BufReader::new(stdout)
             .read_line(&mut line)
@@ -328,7 +477,7 @@ impl Supervisor {
             .as_str()
             .filter(|s| s.len() >= 16)
             .ok_or("Missing bridge token")?;
-        *self.status.lock().unwrap() = Status {
+        *server.status.lock().unwrap() = Status {
             phase: "ready".into(),
             detail: "ComfyUI is running".into(),
             port: Some(port),
@@ -338,14 +487,17 @@ impl Supervisor {
         };
         loop {
             thread::sleep(Duration::from_secs(2));
-            let mut process = self.process.lock().unwrap();
+            let mut process = server.process.lock().unwrap();
             let Some(running) = process.as_mut() else {
                 break;
             };
             if let Ok(Some(_)) = running.child.try_wait() {
                 *process = None;
                 drop(process);
-                self.set("error", "ComfyUI stopped; see comfyui.log");
+                server.set(
+                    "error",
+                    &format!("ComfyUI stopped; see comfyui{suffix}.log"),
+                );
                 break;
             }
         }
@@ -353,7 +505,7 @@ impl Supervisor {
     }
     /// Another node sharing `runtime` may be installing it: wait for it, and
     /// `ensure` then finds the installation done.
-    fn lock_runtime(&self, runtime: &Path) -> Result<fs::File, String> {
+    fn lock_runtime(&self, server: &Server, runtime: &Path) -> Result<fs::File, String> {
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -366,7 +518,7 @@ impl Supervisor {
                 Ok(()) => return Ok(lock),
                 Err(fs::TryLockError::WouldBlock) => {
                     if !told {
-                        self.set(
+                        server.set(
                             "installing",
                             "Another POM node on this machine is installing ComfyUI; waiting for it",
                         );
@@ -453,21 +605,14 @@ impl Supervisor {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Some(mut running) = self.process.lock().unwrap().take() {
-            // Closing stdin makes the bridge stop ComfyUI's whole process
-            // group; give its grace time (5 s) to finish.
-            drop(running.stdin);
-            for _ in 0..70 {
-                if matches!(running.child.try_wait(), Ok(Some(_))) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            let _ = running.child.kill();
-            let _ = running.child.wait();
+        self.main.stop();
+        let workers: Vec<Arc<Server>> = self.workers.lock().unwrap().values().cloned().collect();
+        for server in workers {
+            server.stop();
         }
     }
 }
+
 impl Drop for Supervisor {
     fn drop(&mut self) {
         self.stop();
@@ -499,6 +644,19 @@ pub fn bridge_env(context: &Context) -> Vec<(&'static str, Option<String>)> {
         ("POM_HOST_API_URL", host_api.map(|h| h.base_url.clone())),
         ("POM_HOST_API_TOKEN", host_api.map(|h| h.token.clone())),
     ]
+}
+
+/// The command line of a server: the preferences' flags and, for a CPU
+/// device, `--cpu` (a GPU device is pinned by its environment instead).
+pub fn device_args(context: &Context, device: Option<&crate::components::Device>) -> Vec<String> {
+    let mut args = comfy_args(context);
+    if device.is_some_and(|d| d.is_cpu()) {
+        args.retain(|arg| arg != "--lowvram");
+        if !args.iter().any(|arg| arg == "--cpu") {
+            args.push("--cpu".into());
+        }
+    }
+    args
 }
 
 /// ComfyUI's command line after the fixed `--listen`/`--port`, one per line.
@@ -627,11 +785,11 @@ mod tests {
     #[test]
     fn an_accepted_launch_leaves_the_error_at_once() {
         let supervisor = Supervisor::new();
-        supervisor.set("error", "Runtime download interrupted");
-        assert_eq!(supervisor.begin_launch(false), Some(true));
+        supervisor.main.set("error", "Runtime download interrupted");
+        assert_eq!(supervisor.main.begin_launch(false), Some(true));
         assert_eq!(supervisor.status().phase, "starting");
         assert_eq!(
-            supervisor.begin_launch(false),
+            supervisor.main.begin_launch(false),
             None,
             "a second launch while busy"
         );
