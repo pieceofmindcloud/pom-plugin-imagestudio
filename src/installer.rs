@@ -66,6 +66,16 @@ pub fn torch_backend() -> &'static str {
 /// PyTorch 2.9.
 const ROCM: &str = "rocm7.2";
 
+/// The ROCr runtime of ROCm 7.2.4 (AMD's `hsa-rocr` package). The one in the
+/// PyTorch `rocm7.2` wheels (`1.18.0-rocm-rel-7.2-81`) keeps a thread at 100%
+/// of a core (mostly kernel time) from the first GPU allocation on, model or
+/// no model; 7.2.4 (`rel-7.2-93`, as Strata's runtime) waits idle. It replaces
+/// the wheel's `torch/lib/libhsa-runtime64.so` after every package install.
+const ROCR_URL: &str = "https://repo.radeon.com/rocm/apt/7.2.4/pool/main/h/hsa-rocr/hsa-rocr_1.18.0.70204-93~24.04_amd64.deb";
+const ROCR_SHA: &str = "6af02a99d15efbf21ba0e20a333aac32e2d712aa4b325dd0617842f4cde64ab4";
+const ROCR_LIB: &str = "libhsa-runtime64.so.1.18.70204";
+const MAX_ROCR: u64 = 16 * 1024 * 1024;
+
 /// An NVIDIA card device (`/dev/nvidia0`, ...) in `dev`.
 fn nvidia_card(dev: &Path) -> bool {
     fs::read_dir(dev).is_ok_and(|entries| {
@@ -154,8 +164,14 @@ pub enum InstallMode {
 
 /// What `.installed` holds: the source digest and the PyTorch build, so a
 /// machine whose GPU changed reinstalls its packages.
+/// A ROCm install also names the ROCr it carries, so an install from before
+/// the replacement updates.
 fn stamp(backend: &str) -> String {
-    format!("{SOURCE_SHA} {backend}")
+    if backend == ROCM {
+        format!("{SOURCE_SHA} {backend} {ROCR_LIB}")
+    } else {
+        format!("{SOURCE_SHA} {backend}")
+    }
 }
 
 pub fn install_mode(base: &Path, backend: &str) -> InstallMode {
@@ -376,6 +392,71 @@ fn extract_uv(archive: &Path, base: &Path, artifact: Artifact) -> Result<PathBuf
     Ok(target)
 }
 
+/// The member of a Debian package (an `ar` archive) whose name starts with `prefix`.
+fn deb_member<'a>(deb: &'a [u8], prefix: &str) -> Option<&'a [u8]> {
+    let mut rest = deb.strip_prefix(b"!<arch>\n")?;
+    while rest.len() >= 60 {
+        let (header, body) = rest.split_at(60);
+        let name = std::str::from_utf8(&header[..16]).ok()?.trim_end();
+        let size: usize = std::str::from_utf8(&header[48..58])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        if body.len() < size {
+            return None;
+        }
+        if name.trim_end_matches('/').starts_with(prefix) {
+            return Some(&body[..size]);
+        }
+        rest = &body[(size + size % 2).min(body.len())..];
+    }
+    None
+}
+
+/// Puts the verified `hsa-rocr` package's runtime in place of the wheel's
+/// `libhsa-runtime64.so` in `torch_lib`. It links `librocprofiler-register.so.0`,
+/// which the wheel ships as `librocprofiler-register.so` (same soname): a
+/// link gives it that name.
+fn replace_rocr(deb: &Path, torch_lib: &Path) -> Result<(), String> {
+    let target = torch_lib.join("libhsa-runtime64.so");
+    if !target.is_file() {
+        return Err("PyTorch ROCm libraries are missing; see install.log".into());
+    }
+    let bytes = fs::read(deb).map_err(|_| "Cannot read the ROCr package")?;
+    let data = deb_member(&bytes, "data.tar.gz").ok_or("Invalid ROCr package")?;
+    let mut tar = tar::Archive::new(GzDecoder::new(data));
+    let stage = torch_lib.join("libhsa-runtime64.so.partial");
+    let mut found = false;
+    for entry in tar.entries().map_err(|_| "Invalid ROCr package")? {
+        let mut entry = entry.map_err(|_| "Invalid ROCr package member")?;
+        let path = entry.path().map_err(|_| "Invalid ROCr package path")?;
+        if entry.header().entry_type().is_file()
+            && path.file_name().is_some_and(|name| name == ROCR_LIB)
+        {
+            let mut out = fs::File::create(&stage).map_err(|_| "Cannot write the ROCr runtime")?;
+            io::copy(&mut entry, &mut out).map_err(|_| "Cannot extract the ROCr runtime")?;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Err("ROCr runtime missing from its package".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o755))
+            .map_err(|_| "Cannot set ROCr runtime permissions")?;
+        let register = torch_lib.join("librocprofiler-register.so.0");
+        if !register.exists() {
+            std::os::unix::fs::symlink("librocprofiler-register.so", &register)
+                .map_err(|_| "Cannot link librocprofiler-register")?;
+        }
+    }
+    fs::rename(&stage, &target).map_err(|_| "Cannot replace the ROCr runtime".to_owned())
+}
+
 /// `uv` keeps everything it downloads under the plugin's own directory.
 fn environment(cmd: &mut Command, base: &Path, source: &Path) {
     let boot = base.join("bootstrap");
@@ -468,6 +549,17 @@ pub fn ensure(
         ]);
     environment(&mut packages, base, &source);
     run(packages)?;
+    if backend == ROCM && cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let deb = boot.join("hsa-rocr.deb");
+        download(ROCR_URL, &deb, ROCR_SHA, MAX_ROCR, &mut |_| {})?;
+        replace_rocr(
+            &deb,
+            &base
+                .join("venv/lib")
+                .join(format!("python{PYTHON}/site-packages/torch/lib")),
+        )?;
+        let _ = fs::remove_file(deb);
+    }
 
     fs::write(&marker, stamp(backend)).map_err(|_| "Cannot mark ComfyUI installation")?;
     let _ = fs::remove_file(source_archive);
@@ -499,6 +591,47 @@ mod tests {
             "another PyTorch build reinstalls the packages"
         );
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn rocm_stamp_names_the_rocr_it_carries() {
+        assert_ne!(
+            stamp(ROCM),
+            format!("{SOURCE_SHA} {ROCM}"),
+            "older ROCm installs update"
+        );
+        assert_eq!(stamp("cpu"), format!("{SOURCE_SHA} cpu"));
+        assert_eq!(ROCR_SHA.len(), 64);
+    }
+
+    #[test]
+    fn deb_member_reads_an_ar_archive() {
+        let mut deb = b"!<arch>\n".to_vec();
+        for (name, body) in [
+            ("debian-binary", &b"2.0\n"[..]),
+            ("control.tar.gz", b"abc"),
+            ("data.tar.gz", b"xyz"),
+        ] {
+            deb.extend(
+                format!(
+                    "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    name,
+                    0,
+                    0,
+                    0,
+                    100644,
+                    body.len()
+                )
+                .bytes(),
+            );
+            deb.extend(body);
+            if body.len() % 2 == 1 {
+                deb.push(b'\n');
+            }
+        }
+        assert_eq!(deb_member(&deb, "data.tar.gz"), Some(&b"xyz"[..]));
+        assert_eq!(deb_member(&deb, "control.tar"), Some(&b"abc"[..]));
+        assert_eq!(deb_member(&deb, "missing"), None);
     }
 
     #[test]
