@@ -144,6 +144,28 @@ impl Served {
                 .unwrap_or_default();
             return Err(format!("{name} is not on this machine"));
         }
+        // The diffusion's LoRAs (`options.loras`): files of this machine, applied by pom_components.
+        if let Some(loras) = assignment["options"].get("loras") {
+            if component != "diffusion" {
+                return Err("only the diffusion takes LoRAs".into());
+            }
+            for lora in loras.as_array().ok_or("loras must be a list")? {
+                let path = lora["path"].as_str().unwrap_or_default();
+                if !Path::new(path).is_file() {
+                    let name = Path::new(path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    return Err(format!("the LoRA {name} is not on this machine"));
+                }
+                if !lora["strength"]
+                    .as_f64()
+                    .is_some_and(|s| s.is_finite() && s.abs() <= 10.0)
+                {
+                    return Err("a LoRA needs a strength between -10 and 10".into());
+                }
+            }
+        }
         let mut items = self.items.lock().unwrap();
         items.retain(|item| !(item["deploy_id"] == deploy_id && item["component"] == component));
         items.push(json!({
@@ -398,6 +420,35 @@ mod tests {
             reloaded.service("error", "x")["components"][0]["status"],
             "error"
         );
+    }
+
+    #[test]
+    fn the_diffusion_loras_are_checked_and_kept_for_comfyui() {
+        let (_scratch, state, home, file) = dirs();
+        let lora = file.with_file_name("turbo.safetensors");
+        fs::write(&lora, b"x").unwrap();
+        let served = Served::new(&state, &home);
+        let mut diffusion = assignment("img-1", "diffusion", &file);
+        diffusion["options"] =
+            json!({"loras": [{"path": lora.to_string_lossy(), "strength": 0.8}]});
+        served.serve(&diffusion, true).unwrap();
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(comfy_file(&state)).unwrap()).unwrap();
+        assert_eq!(written[0]["options"]["loras"][0]["strength"], 0.8);
+
+        let mut missing = assignment("img-1", "diffusion", &file);
+        missing["options"] =
+            json!({"loras": [{"path": "/nowhere/x.safetensors", "strength": 1.0}]});
+        assert!(served
+            .serve(&missing, true)
+            .unwrap_err()
+            .contains("x.safetensors is not on this machine"));
+        let mut on_vae = assignment("img-1", "vae", &file);
+        on_vae["options"] = json!({"loras": [{"path": lora.to_string_lossy(), "strength": 1.0}]});
+        assert!(served.serve(&on_vae, true).is_err());
+        let mut strong = assignment("img-1", "diffusion", &file);
+        strong["options"] = json!({"loras": [{"path": lora.to_string_lossy(), "strength": 50.0}]});
+        assert!(served.serve(&strong, true).is_err());
     }
 
     #[test]

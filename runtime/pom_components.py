@@ -13,6 +13,8 @@ Bodies both ways are a safetensors file: the tensors carry the data and
 `__metadata__["args"]` a JSON string with every other value. Never pickle.
 
 - diffusion `load`  -> how the client rebuilds the model without weights
+  (the entry's `options.loras`, `[{"path", "strength"}]`, are applied over the
+  model first, as ComfyUI's LoraLoaderModelOnly does)
 - diffusion `apply` -> the model's `apply_model` on the client's inputs
 - text_encoder `encode` -> the conditioning of a prompt
 - vae `load`, `decode`, `encode`
@@ -234,8 +236,25 @@ def _diffusion(entry):
     if dtype is not None:
         model_options["dtype"] = dtype
     patcher = comfy.sd.load_diffusion_model(entry["paths"][0], model_options=model_options)
+    patcher = _apply_loras(patcher, options.get("loras") or [])
     with _cache_lock:
         _cache[key] = patcher
+    return patcher
+
+
+def _apply_loras(patcher, loras):
+    """Each LoRA over the diffusion model, in order (LoraLoaderModelOnly: no CLIP
+    side). The cache key holds the options, so another set of LoRAs is another model."""
+    if not loras:
+        return patcher
+    import comfy.sd
+    import comfy.utils
+
+    for lora in loras:
+        weights, metadata = comfy.utils.load_torch_file(lora["path"], safe_load=True, return_metadata=True)
+        patcher, _ = comfy.sd.load_lora_for_models(
+            patcher, None, weights, float(lora.get("strength", 1.0)), 0, lora_metadata=metadata
+        )
     return patcher
 
 

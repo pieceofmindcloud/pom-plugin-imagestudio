@@ -110,6 +110,36 @@ class Served(unittest.TestCase):
         self.assertIs(pom_components._lock_for(("img-1", "vae")), pom_components._lock_for(("img-2", "diffusion")))
 
 
+class Loras(unittest.TestCase):
+    def test_the_loras_go_over_the_diffusion_model_in_order(self):
+        calls = []
+        sd = types.ModuleType("comfy.sd")
+        sd.load_lora_for_models = lambda model, clip, weights, strength, strength_clip, lora_metadata=None: (
+            calls.append((model, clip, weights, strength, strength_clip)) or (model + "+" + weights, None)
+        )
+        utils = types.ModuleType("comfy.utils")
+        utils.load_torch_file = lambda path, safe_load=False, return_metadata=False: (os.path.basename(path), {})
+        comfy = types.ModuleType("comfy")
+        comfy.sd, comfy.utils = sd, utils
+        saved = {k: sys.modules.get(k) for k in ("comfy", "comfy.sd", "comfy.utils")}
+        sys.modules.update({"comfy": comfy, "comfy.sd": sd, "comfy.utils": utils})
+        try:
+            out = pom_components._apply_loras(
+                "model", [{"path": "/l/a.safetensors", "strength": 0.5}, {"path": "/l/b.safetensors"}]
+            )
+            same = pom_components._apply_loras("model", [])
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = value
+        self.assertEqual(out, "model+a.safetensors+b.safetensors")
+        self.assertEqual(calls[0], ("model", None, "a.safetensors", 0.5, 0))
+        self.assertEqual(calls[1][3], 1.0, "a LoRA without a strength applies at full strength")
+        self.assertEqual(same, "model")
+
+
 class GpuYield(unittest.TestCase):
     def test_yield_unloads_under_the_gpu_lock(self):
         calls = []
