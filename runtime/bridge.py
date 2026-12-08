@@ -197,16 +197,8 @@ def watch(child):
     os.kill(os.getpid(), signal.SIGTERM)
 
 
-DYNAMIC_VRAM_FLAGS = ("--enable-dynamic-vram", "--disable-dynamic-vram")
-
-
 def comfy_command(source, home, port):
     extra = [arg for arg in os.environ.get("POM_COMFYUI_ARGS", "").split("\n") if arg]
-    # On ROCm, comfy-aimdo's dynamic VRAM keeps one thread spinning at 100% of a core
-    # (mostly in the kernel) even with no model loaded, and reserves host memory up front.
-    # The source lives in `runtime/<backend>/source`; an explicit flag in the preferences wins.
-    if source.parent.name.startswith("rocm") and not any(arg in DYNAMIC_VRAM_FLAGS for arg in extra):
-        extra.append("--disable-dynamic-vram")
     return [sys.executable, str(source / "main.py"), "--listen", "127.0.0.1", "--port", str(port),
             "--base-directory", str(home), "--disable-auto-launch", *extra]
 
