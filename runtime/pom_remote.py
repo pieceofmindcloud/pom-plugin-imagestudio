@@ -263,9 +263,20 @@ def _watch_executions():
     instance.send_sync = send_sync
 
 
+def current(target):
+    """The network's entry now for the model `target` names: ComfyUI keeps a
+    loader's output between prompts while its name is unchanged, so a stand-in
+    made before an undeploy and deploy would still call the old deployment."""
+    for entry in network_components():
+        if entry.get("component") == target.get("component") and name_of(entry) == name_of(target):
+            return entry
+    return target
+
+
 def call(target, op, body):
     """Run `op` on the machine serving `target`; the answer's body, or a
     RuntimeError naming the component and the machine."""
+    target = current(target)
     base, token = _host_api()
     where = f"{target.get('component')} on {target.get('hostname')}"
     if not base or not token:

@@ -225,6 +225,13 @@ class Remote(unittest.TestCase):
         self.assertEqual(local.add_patches({"w": 1}), ["w"])
         self.assertEqual(comfy.model_patcher.ModelPatcher(remote).add_patches({}), [])
 
+    def test_a_stand_in_from_an_earlier_deployment_calls_the_current_one(self):
+        target = pom_remote.target_of("POM ▸ Z-Image ▸ ae.safetensors", "vae")
+        stale = dict(target, deploy_id="img-old", hostname="gone")
+        pom_remote.call(stale, "decode", b"")
+        path = self.node.calls[-1][0]
+        self.assertEqual(path, "/api/plugin-host/component/img-1/vae/decode")
+
     def test_a_dropped_answer_names_the_machine(self):
         self.node.drop = True
         target = pom_remote.target_of("POM ▸ Z-Image ▸ ae.safetensors", "vae")
