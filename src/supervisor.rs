@@ -796,6 +796,12 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         assert_eq!(kfd_preload(&base, "cu130").unwrap(), None);
         assert_eq!(kfd_preload(&base, "cpu").unwrap(), None);
+        // Only a Linux build carries the shim (ROCm runs only there).
+        if KFD_SHIM.is_empty() {
+            assert_eq!(kfd_preload(&base, "rocm7.2").unwrap(), None);
+            fs::remove_dir_all(&base).unwrap();
+            return;
+        }
         let preload = kfd_preload(&base, "rocm7.2").unwrap().unwrap();
         let shim = base.join("kfd_event_age.so");
         assert!(preload.starts_with(&*shim.to_string_lossy()));
