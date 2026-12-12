@@ -14,6 +14,12 @@
         "description": "Keep ComfyUI's weights in system RAM and move them to the GPU per step (--lowvram). Use it when POM's own models hold most of the GPU."
       },
       {
+        "key": "prefer_amd",
+        "label": "Prefer the AMD GPU",
+        "default": false,
+        "description": "On a machine with AMD and NVIDIA cards, run the main ComfyUI on the AMD card (ROCm) instead of the NVIDIA one. Components deployed to a chosen card run on that card either way."
+      },
+      {
         "key": "cpu_only",
         "label": "CPU only",
         "default": false,

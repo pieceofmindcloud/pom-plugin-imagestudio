@@ -30,6 +30,7 @@ pub struct LaunchIdentity {
     host_api: Option<HostApi>,
     cpu_only: bool,
     low_vram: bool,
+    prefer_amd: bool,
 }
 
 #[derive(Clone, Default)]
@@ -136,6 +137,7 @@ impl Context {
             host_api: self.host_api.clone(),
             cpu_only: self.feature("cpu_only"),
             low_vram: self.feature("low_vram"),
+            prefer_amd: self.feature("prefer_amd"),
         }
     }
 

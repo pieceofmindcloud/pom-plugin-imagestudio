@@ -16,7 +16,7 @@ models the POM cluster serves. User guide: [`docs/getting-started.md`](docs/gett
 | `runtime/bridge.py` | per-launch token check in front of ComfyUI's loopback server, HTTP and WebSocket relay, process-group stop |
 | `runtime/pom_nodes.py` | the `POM` node category installed into `custom_nodes/pom_nodes` |
 | `ui/` | the screen: maps the status to POM's loader, then the full-bleed iframe |
-| `release/manifest.json` | release contract: ABI, `feature_set`, preferences (`low_vram`, `cpu_only`) |
+| `release/manifest.json` | release contract: ABI, `feature_set`, preferences (`low_vram`, `prefer_amd`, `cpu_only`) |
 | `tests/contract.rs` | static contract checks of both manifests |
 
 ## Build and verify

@@ -370,10 +370,16 @@ impl Supervisor {
         let home = Self::home_of(&context, &base);
         fs::create_dir_all(home.join("custom_nodes"))
             .map_err(|_| "Cannot create ComfyUI data directory")?;
+        let pin = server
+            .device
+            .as_ref()
+            .and_then(|device| device.pin.as_ref());
         let backend = if context.feature("cpu_only") {
             "cpu"
+        } else if let Some((variable, _)) = pin {
+            installer::gpu_backend(variable)
         } else {
-            installer::torch_backend()
+            installer::main_backend(context.feature("prefer_amd"))
         };
         // The installation (source, Python, packages) lives in `runtime/`,
         // which a machine with several nodes may share between them (one
@@ -433,7 +439,7 @@ impl Supervisor {
             .env_remove("PYTHONPATH")
             .env(
                 "POM_COMFYUI_ARGS",
-                device_args(&context, server.device.as_ref()).join("\n"),
+                backend_args(device_args(&context, server.device.as_ref()), backend).join("\n"),
             )
             .env("POM_COMFYUI_LOG", format!("comfyui{suffix}.log"))
             // This node's own served list and in-flight counts: the nodes of one
@@ -692,6 +698,16 @@ pub fn device_args(context: &Context, device: Option<&crate::components::Device>
     args
 }
 
+/// A CPU build of PyTorch cannot run ComfyUI's CUDA path: whatever picked it,
+/// ComfyUI must be told (`--cpu`).
+fn backend_args(mut args: Vec<String>, backend: &str) -> Vec<String> {
+    if backend == "cpu" && !args.iter().any(|arg| arg == "--cpu") {
+        args.retain(|arg| arg != "--lowvram");
+        args.push("--cpu".into());
+    }
+    args
+}
+
 /// ComfyUI's command line after the fixed `--listen`/`--port`, one per line.
 pub fn comfy_args(context: &Context) -> Vec<String> {
     let mut args = Vec::new();
@@ -898,6 +914,14 @@ mod tests {
             comfy_args(&with(json!({"low_vram": true, "cpu_only": true}))),
             ["--cpu"]
         );
+    }
+
+    #[test]
+    fn a_cpu_build_always_runs_with_cpu() {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        assert_eq!(backend_args(args(&["--lowvram"]), "cpu"), ["--cpu"]);
+        assert_eq!(backend_args(args(&["--cpu"]), "cpu"), ["--cpu"]);
+        assert_eq!(backend_args(args(&["--lowvram"]), "cu130"), ["--lowvram"]);
     }
 
     #[test]

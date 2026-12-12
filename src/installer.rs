@@ -61,21 +61,37 @@ pub fn torch_backend() -> &'static str {
     }
 }
 
+/// The PyTorch build of the main ComfyUI (no card pinned): with `prefer_amd`
+/// a machine with an AMD card runs it there (ROCm) even when it also has an
+/// NVIDIA one.
+pub fn main_backend(prefer_amd: bool) -> &'static str {
+    if prefer_amd && std::env::consts::OS == "linux" && Path::new("/dev/kfd").exists() {
+        ROCM
+    } else {
+        torch_backend()
+    }
+}
+
+/// The PyTorch build for one card: a ComfyUI pinned to an AMD card needs ROCm
+/// and one pinned to an NVIDIA card CUDA, whichever wins for the machine.
+pub fn gpu_backend(pin: &str) -> &'static str {
+    if pin == "HIP_VISIBLE_DEVICES" {
+        ROCM
+    } else {
+        cuda_backend(nvidia_driver().as_deref())
+    }
+}
+
 /// The PyTorch ROCm build: its wheels carry the ROCm libraries, so the
 /// machine only needs the kernel driver (`/dev/kfd`). `rocm6.4` stopped at
 /// PyTorch 2.9.
 const ROCM: &str = "rocm7.2";
 
-/// An NVIDIA card device (`/dev/nvidia0`, ...) in `dev`.
+/// An NVIDIA card device (`/dev/nvidia0`, ...) in `dev`. Each card is looked
+/// up by name: POM's plugin sandbox grants the card devices but not listing
+/// `/dev` itself.
 fn nvidia_card(dev: &Path) -> bool {
-    fs::read_dir(dev).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.strip_prefix("nvidia")
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        })
-    })
+    (0..64).any(|card| dev.join(format!("nvidia{card}")).exists())
 }
 
 /// ComfyUI needs a `cu130` PyTorch for its optimized CUDA kernels (comfy-kitchen:
@@ -530,6 +546,12 @@ mod tests {
         fs::write(dev.join("nvidia0"), "").unwrap();
         assert!(nvidia_card(&dev));
         fs::remove_dir_all(&dev).unwrap();
+    }
+
+    #[test]
+    fn a_card_picks_its_vendors_build() {
+        assert_eq!(gpu_backend("HIP_VISIBLE_DEVICES"), ROCM);
+        assert!(["cu130", "cu128"].contains(&gpu_backend("CUDA_VISIBLE_DEVICES")));
     }
 
     #[test]
