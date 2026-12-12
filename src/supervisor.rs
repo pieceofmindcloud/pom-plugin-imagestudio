@@ -466,6 +466,11 @@ impl Supervisor {
         }
         // A device's ComfyUI sees only its GPU.
         if let Some((key, value)) = server.device.as_ref().and_then(|d| d.pin.clone()) {
+            // CUDA numbers its cards fastest first unless told otherwise;
+            // the node's ordinals follow the PCI bus, as nvidia-smi does.
+            if key == "CUDA_VISIBLE_DEVICES" {
+                cmd.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+            }
             cmd.env(key, value);
         }
         #[cfg(target_os = "linux")]
